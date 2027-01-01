@@ -13,7 +13,6 @@ SEEN_FILE = "seen_deals.json"
 MIN_DISCOUNT_STANDARD = 25.0   # Seuil normal (%)
 MIN_DISCOUNT_PRIORITY = 15.0   # Seuil abaissé pour les marques très recherchées (%)
 
-# Pays surveillés (min_price plus élevé à l'étranger pour amortir les ~5-7€ de port)
 COUNTRIES = [
     {"code": "FR", "flag": "🇫🇷", "amazon": "amazon.fr", "camel": "fr.camelcamelcamel.com", "keepa_id": 4, "min_price": 15.0},
     {"code": "DE", "flag": "🇩🇪", "amazon": "amazon.de", "camel": "de.camelcamelcamel.com", "keepa_id": 3, "min_price": 30.0},
@@ -23,10 +22,10 @@ COUNTRIES = [
 
 # Marques prioritaires (alerte dès -15%)
 PRIORITY_KEYWORDS = [
-    "apple", "iphone", "ipad", "airpods", "macbook", "nintendo", "switch",
-    "playstation", "ps5", "xbox", "meta quest", "dyson", "dreame", "roborock",
-    "makita", "milwaukee", "dewalt", "bosch professional", "lego", "rtx",
-    "ryzen", "sonos", "garmin", "gopro", "dji", "steam deck",
+    "apple", "iphone", "ipad", "airpods", "macbook", "nintendo", "switch oled",
+    "switch 2", "playstation", "ps5", "xbox", "meta quest", "dyson", "dreame",
+    "roborock", "makita", "milwaukee", "dewalt", "bosch professional", "lego",
+    "rtx", "ryzen", "sonos", "garmin", "gopro", "dji", "steam deck",
 ]
 
 # Autres marques qui chauffent bien sur Dealabs (alerte dès -25%)
@@ -49,8 +48,11 @@ STANDARD_KEYWORDS = [
     "playmobil", "ravensburger", "asmodee",
 ]
 
-# Blacklist multilingue (FR / DE / ES / IT)
+# Blacklist multilingue (FR / DE / ES / IT + claviers non-AZERTY)
 BLACKLIST = [
+    # Claviers / PC étrangers
+    "qwerty", "qwertz", "us-layout", "uk-layout", "de-layout", "es-layout",
+    "it-layout", "español", "teclado español", "tastiera italiana", "deutsches layout",
     # FR
     "coque", "étui", "etui", "housse", "verre trempé", "verre trempe",
     "film de protection", "film protecteur", "protection d'écran",
@@ -169,7 +171,7 @@ def send_discord_alert(country, clean_title, discount, price, keyword, is_priori
 
     price_tag = f" | {price:.2f} €".replace(".", ",") if price else ""
     badge = "⭐ " if is_priority else "🔥 "
-    color = 15844367 if is_priority else 16734296  # Or pour prioritaire, Orange sinon
+    color = 15844367 if is_priority else 16734296
 
     keepa_local = f"https://keepa.com/#!product/{country['keepa_id']}-{asin}" if asin else camel_url
     keepa_fr = f"https://keepa.com/#!product/4-{asin}" if asin else None
@@ -207,72 +209,72 @@ def send_discord_alert(country, clean_title, discount, price, keyword, is_priori
 def check_deals():
     seen = load_seen()
     seen_set = set(seen)
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; DealFinder/3.0)"}
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; DealFinder/3.1)"}
     new_deals = 0
 
     for country in COUNTRIES:
-        rss_urls = [
-            f"https://{country['camel']}/top_drops/feed?t=relative&s=relative&i=1&d=15",
-            f"https://{country['camel']}/top_drops/feed?t=relative&s=relative&i=7&d=25",
-        ]
+        rss_url = f"https://{country['camel']}/top_drops/feed?t=relative&s=relative&i=1&d=15"
 
-        for rss_url in rss_urls:
-            try:
-                resp = requests.get(rss_url, headers=headers, timeout=15)
-                resp.raise_for_status()
-                feed = feedparser.parse(resp.content)
-            except Exception as e:
-                print(f"[{country['code']}] Erreur flux {rss_url} : {e}")
+        try:
+            resp = requests.get(rss_url, headers=headers, timeout=15)
+            if resp.status_code == 429:
+                print(f"[{country['code']}] Rate-limit 429, pause 15s...")
+                time.sleep(15)
+                continue
+            resp.raise_for_status()
+            feed = feedparser.parse(resp.content)
+        except Exception as e:
+            print(f"[{country['code']}] Erreur flux : {e}")
+            continue
+
+        for entry in feed.entries:
+            camel_url = entry.link
+            asin = extract_asin(camel_url)
+            deal_id = f"{country['code']}:{asin}" if asin else camel_url
+
+            if deal_id in seen_set:
                 continue
 
-            for entry in feed.entries:
-                camel_url = entry.link
-                asin = extract_asin(camel_url)
-                deal_id = f"{country['code']}:{asin}" if asin else camel_url
+            raw_title = entry.title
+            summary = entry.get("summary", "")
+            full_text = f"{raw_title} {summary}"
 
-                if deal_id in seen_set:
-                    continue
+            if any(term in full_text.lower() for term in EXCLUDED_SELLERS):
+                continue
 
-                raw_title = entry.title
-                summary = entry.get("summary", "")
-                full_text = f"{raw_title} {summary}"
+            clean_title = clean_product_title(raw_title)
+            if is_blacklisted(clean_title):
+                continue
 
-                if any(term in full_text.lower() for term in EXCLUDED_SELLERS):
-                    continue
+            keyword, is_priority = match_keyword(clean_title)
+            if not keyword:
+                continue
 
-                clean_title = clean_product_title(raw_title)
-                if is_blacklisted(clean_title):
-                    continue
+            discount = extract_discount(full_text)
+            min_discount = MIN_DISCOUNT_PRIORITY if is_priority else MIN_DISCOUNT_STANDARD
+            if discount < min_discount:
+                continue
 
-                keyword, is_priority = match_keyword(clean_title)
-                if not keyword:
-                    continue
+            price = extract_current_price(full_text)
+            if price is not None and price < country["min_price"]:
+                continue
 
-                discount = extract_discount(full_text)
-                min_discount = MIN_DISCOUNT_PRIORITY if is_priority else MIN_DISCOUNT_STANDARD
-                if discount < min_discount:
-                    continue
+            amazon_url = f"https://www.{country['amazon']}/dp/{asin}" if asin else camel_url
+            print(f"[{country['code']}] -{discount:.1f}% ({keyword}) : {clean_title}")
 
-                price = extract_current_price(full_text)
-                if price is not None and price < country["min_price"]:
-                    continue
+            try:
+                send_discord_alert(
+                    country, clean_title, discount, price, keyword,
+                    is_priority, asin, amazon_url, camel_url
+                )
+                seen.append(deal_id)
+                seen_set.add(deal_id)
+                new_deals += 1
+                time.sleep(1)
+            except Exception as e:
+                print(f"Erreur envoi Discord : {e}")
 
-                amazon_url = f"https://www.{country['amazon']}/dp/{asin}" if asin else camel_url
-                print(f"[{country['code']}] -{discount:.1f}% ({keyword}) : {clean_title}")
-
-                try:
-                    send_discord_alert(
-                        country, clean_title, discount, price, keyword,
-                        is_priority, asin, amazon_url, camel_url
-                    )
-                    seen.append(deal_id)
-                    seen_set.add(deal_id)
-                    new_deals += 1
-                    time.sleep(1)
-                except Exception as e:
-                    print(f"Erreur envoi Discord : {e}")
-
-            time.sleep(1.5)  # Pause courtoise entre chaque flux
+        time.sleep(6)  # Pause entre chaque pays pour éviter le 429
 
     save_seen(seen)
     print(f"Terminé : {new_deals} nouveau(x) deal(s) envoyé(s).")
